@@ -15,9 +15,11 @@ import java.nio.file.*;
 import java.security.MessageDigest;
 import java.util.*;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
-/** Repository entry point: read git and files, calculate both snapshots, write a review report. */
 public final class LookaheadAudit {
+    private static final List<String> INVENTORY_COLUMNS = AuditSupport.list("anchor", "production",
+            "line", "column", "amount", "triage", "tokenProbe");
     private static final Set<String> BUILD_INPUTS = AuditSupport.set("build.gradle", "settings.gradle",
             "build.gradle.kts", "settings.gradle.kts", "gradle.properties", "pom.xml", "gradlew",
             "gradlew.bat", "mvnw", "mvnw.cmd");
@@ -29,12 +31,23 @@ public final class LookaheadAudit {
     public static void main(String[] args) throws Exception {
         if (args.length < 8) {
             throw new IllegalArgumentException(
-                    "root base-ref report-directory evidence.tsv grammar-path cache-directory "
-                            + "fail-on-findings full-analysis [additional-watched-path ...]");
+                    "Usage: LookaheadAudit root base-ref report-directory evidence.tsv "
+                            + "grammar-path cache-directory fail-on-findings full-analysis "
+                            + "[additional-watched-path ...]\nUse true or false for both flags.");
         }
         audit(Paths.get(args[0]), args[1], Paths.get(args[2]), Paths.get(args[3]), args[4],
-                Paths.get(args[5]), Boolean.parseBoolean(args[6]), Boolean.parseBoolean(args[7]),
-                Arrays.asList(args).subList(8, args.length));
+                Paths.get(args[5]), flag("fail-on-findings", args[6]),
+                flag("full-analysis", args[7]), Arrays.asList(args).subList(8, args.length));
+    }
+
+    private static boolean flag(String name, String value) {
+        if ("true".equalsIgnoreCase(value)) {
+            return true;
+        }
+        if ("false".equalsIgnoreCase(value)) {
+            return false;
+        }
+        throw new IllegalArgumentException(name + " must be true or false, got '" + value + "'");
     }
 
     /**
@@ -47,17 +60,15 @@ public final class LookaheadAudit {
             List<String> additionalWatchedPaths) throws Exception {
         Path root = repository.toAbsolutePath().normalize();
         Path output = reportDirectory.toAbsolutePath().normalize();
-        validatePath(grammarPath);
         if (!grammarPath.endsWith(".jj") && !grammarPath.endsWith(".jjt")) {
             throw new IllegalArgumentException("Expected a .jj or .jjt grammar: " + grammarPath);
         }
-        if (Files.isSymbolicLink(root.resolve(grammarPath))) {
+        String grammar = repositoryPath(grammarPath);
+        if (Files.isSymbolicLink(root.resolve(grammar))) {
             throw new IllegalStateException("Symlink grammar: " + grammarPath);
         }
-        List<String> watchedPaths = new ArrayList<>(additionalWatchedPaths);
-        for (String path : watchedPaths) {
-            validatePath(path);
-        }
+        List<String> watchedPaths = additionalWatchedPaths.stream()
+                .map(LookaheadAudit::repositoryPath).collect(Collectors.toList());
         Path cache = cacheDirectory.toAbsolutePath().normalize();
         Files.createDirectories(output);
         String base = baseCommit(root, baseRef);
@@ -67,14 +78,14 @@ public final class LookaheadAudit {
 
         System.out.println("Calculating base lookahead facts at " + base);
         LookaheadSnapshot before =
-                load(git(root, "show", base + ":" + grammarPath), output.resolve("base"),
+                load(git(root, "show", base + ":" + grammar), output.resolve("base"),
                         LookaheadAnalysis.sha(LookaheadAnalysis.json(beforeInputs)), engine,
-                        cache, null, full, grammarPath);
+                        cache, null, full, grammar);
         System.out.println("Calculating working-tree lookahead facts");
         LookaheadSnapshot after =
-                load(AuditSupport.readString(root.resolve(grammarPath)), output.resolve("current"),
+                load(AuditSupport.readString(root.resolve(grammar)), output.resolve("current"),
                         LookaheadAnalysis.sha(LookaheadAnalysis.json(afterInputs)), engine,
-                        cache, before, full, grammarPath);
+                        cache, before, full, grammar);
         Evidence evidence = readEvidence(evidenceFile, after.contexts());
         Map<String, Object> report =
                 LookaheadSnapshot.compare(before, after, evidence.bindings, evidence.scopes);
@@ -85,24 +96,29 @@ public final class LookaheadAudit {
         report.put("analysisCurrent", after.statistics);
         report.put("guarantee",
                 "Tracked-context change detection only; no automatic rewrite or semantic equivalence claim.");
-        AuditSupport.writeString(output.resolve("report.json"), LookaheadAnalysis.json(report) + "\n");
-        writeInventory(output, after);
+        writeReport(output, report, after, evidence, failOnFindings);
+    }
+
+    private static void writeReport(Path output, Map<String, Object> report,
+            LookaheadSnapshot snapshot, Evidence evidence, boolean failOnFindings) throws IOException {
+        Path reportFile = output.resolve("report.json");
+        AuditSupport.writeString(reportFile, LookaheadAnalysis.json(report) + "\n");
+        writeInventory(output, snapshot);
         Files.write(output.resolve("binding-candidates.tsv"), evidence.proposed);
-        System.out.println("Lookahead report: " + output.resolve("report.json"));
-        if (failOnFindings && Boolean.TRUE.equals(report.get("needsReview"))) {
-            throw new IllegalStateException("Lookahead contexts require review; see report.json");
+        boolean needsReview = Boolean.TRUE.equals(report.get("needsReview"));
+        System.out.println((needsReview ? "Review required: " : "No findings: ") + reportFile);
+        if (failOnFindings && needsReview) {
+            throw new IllegalStateException("Review the lookahead findings in " + reportFile);
         }
     }
 
     private static void writeInventory(Path output, LookaheadSnapshot snapshot) throws IOException {
-        List<String> lines = new ArrayList<>();
-        lines.add("anchor\tproduction\tline\tcolumn\tamount\ttriage\ttokenProbe");
-        for (Map<String, Object> site : snapshot.sites) {
-            lines.add(AuditSupport.list("anchor", "production", "line", "column", "amount", "triage",
-                    "tokenProbe").stream().map(key -> String.valueOf(site.get(key)))
-                    .collect(Collectors.joining("\t")));
-        }
-        Files.write(output.resolve("inventory.tsv"), lines);
+        String header = String.join("\t", INVENTORY_COLUMNS);
+        Stream<String> rows = snapshot.sites.stream().map(site -> INVENTORY_COLUMNS.stream()
+                .map(key -> String.valueOf(site.get(key)))
+                .collect(Collectors.joining("\t")));
+        Files.write(output.resolve("inventory.tsv"),
+                Stream.concat(Stream.of(header), rows).collect(Collectors.toList()));
         AuditSupport.writeString(output.resolve("inventory.json"),
                 LookaheadAnalysis.json(snapshot.sites) + "\n");
     }
@@ -146,7 +162,9 @@ public final class LookaheadAudit {
             String key = unique ? matching.get(0) : "unbound:" + fields[0];
             String fingerprint = scope.equals("token-probe") ? "tokenFingerprint" : "fingerprint";
             validateTokenScope(scope, unique ? contexts.get(key) : AuditSupport.list());
-            bindings.put(key, fields[1]);
+            if (bindings.putIfAbsent(key, fields[1]) != null) {
+                throw new IllegalArgumentException("Duplicate evidence for " + key);
+            }
             scopes.put(key, scope);
             if (unique) {
                 propose(fields, contexts.get(key), fingerprint, scope);
@@ -185,9 +203,9 @@ public final class LookaheadAudit {
     }
 
     private static boolean watched(String path, List<String> additional) {
-        return BUILD_INPUTS.contains(path) || java.util.stream.Stream
-                .concat(INPUT_DIRECTORIES.stream(), additional.stream())
-                .anyMatch(directory -> path.equals(directory) || path.startsWith(directory + "/"));
+        return BUILD_INPUTS.contains(path)
+                || Stream.concat(INPUT_DIRECTORIES.stream(), additional.stream())
+                        .anyMatch(dir -> path.equals(dir) || path.startsWith(dir + "/"));
     }
 
     static LookaheadSnapshot generate(String source, Path directory, String external, String engine)
@@ -205,31 +223,35 @@ public final class LookaheadAudit {
         long started = System.nanoTime();
         String key = LookaheadCache.key(source, engine + "\n" + grammarPath);
         LookaheadSnapshot snapshot = full ? null : LookaheadCache.read(cache, key);
-        if (snapshot == null) {
+        if (snapshot != null) {
+            snapshot.externalHash = external;
+            recordCacheHit(snapshot);
+        } else {
             snapshot = generate(source, directory, external, engine, full ? null : previous, grammarPath);
             snapshot.statistics.put("frontEndCacheHit", false);
             snapshot.statistics.put("jjtreeRuns", grammarPath.endsWith(".jjt") ? 1 : 0);
             if (!full) {
                 LookaheadCache.write(cache, key, snapshot);
             }
-        } else {
-            // Each read returns a separate value, including when base and current keys match.
-            snapshot.externalHash = external;
-            snapshot.statistics.put("mode", "content-hit");
-            snapshot.statistics.put("frontEndCacheHit", true);
-            for (String name : AuditSupport.list("jjtreeRuns", "javaCCParses", "parsedProductions",
-                    "firstProductionsRecomputed", "firstComponentsRecomputed",
-                    "ruleProductionsRecomputed", "followProductionsRecomputed", "sitesRecomputed",
-                    "dependencyContextsRecomputed")) {
-                snapshot.statistics.put(name, 0);
-            }
-            snapshot.statistics.put("firstProductionsReused", snapshot.productions.size());
-            snapshot.statistics.put("followProductionsReused", snapshot.productions.size());
-            snapshot.statistics.put("sitesReused", snapshot.sites.size());
-            snapshot.statistics.put("dependencyContextsReused", snapshot.dependencyCache.size());
         }
         snapshot.statistics.put("elapsedMillis", (int) ((System.nanoTime() - started) / 1_000_000));
         return snapshot;
+    }
+
+    private static void recordCacheHit(LookaheadSnapshot snapshot) {
+        Map<String, Object> statistics = snapshot.statistics;
+        statistics.put("mode", "content-hit");
+        statistics.put("frontEndCacheHit", true);
+        for (String name : AuditSupport.list("jjtreeRuns", "javaCCParses", "parsedProductions",
+                "firstProductionsRecomputed", "firstComponentsRecomputed",
+                "ruleProductionsRecomputed", "followProductionsRecomputed", "sitesRecomputed",
+                "dependencyContextsRecomputed")) {
+            statistics.put(name, 0);
+        }
+        statistics.put("firstProductionsReused", snapshot.productions.size());
+        statistics.put("followProductionsReused", snapshot.productions.size());
+        statistics.put("sitesReused", snapshot.sites.size());
+        statistics.put("dependencyContextsReused", snapshot.dependencyCache.size());
     }
 
     private static LookaheadSnapshot generate(String source, Path directory, String external,
@@ -292,7 +314,7 @@ public final class LookaheadAudit {
             if (!Files.exists(start, LinkOption.NOFOLLOW_LINKS)) {
                 continue;
             }
-            try (java.util.stream.Stream<Path> paths = Files.walk(start)) {
+            try (Stream<Path> paths = Files.walk(start)) {
                 for (Path path : paths.collect(Collectors.toList())) {
                     if (Files.isSymbolicLink(path)) {
                         throw new IllegalStateException("Symlink in watched inputs: " + path);
@@ -321,12 +343,13 @@ public final class LookaheadAudit {
         result.put(root.relativize(path).toString().replace('\\', '/'), hash.toString());
     }
 
-    private static void validatePath(String path) {
+    private static String repositoryPath(String path) {
         Path value = Paths.get(path);
-        if (AuditSupport.isBlank(path) || value.isAbsolute() || !value.normalize().equals(value)
+        if (AuditSupport.isBlank(path) || value.getRoot() != null || !value.normalize().equals(value)
                 || value.startsWith("..") || path.indexOf('\\') >= 0) {
             throw new IllegalArgumentException("Expected a repository-relative path: " + path);
         }
+        return value.toString().replace('\\', '/');
     }
 
     private static String engine() throws Exception {
@@ -335,7 +358,6 @@ public final class LookaheadAudit {
             inputs.put(property, System.getProperty(property, ""));
         }
         inputs.put("jjtree-arguments", "file.encoding=UTF-8;GRAMMAR_ENCODING=UTF-8");
-        // Hash actual loaded artifacts, independent of Maven coordinates or JAR filenames.
         Set<Path> artifacts = new TreeSet<>();
         for (Class<?> type : AuditSupport.list(LookaheadAudit.class, org.javacc.parser.Context.class,
                 org.javacc.jjtree.Main.class)) {
@@ -350,7 +372,7 @@ public final class LookaheadAudit {
         for (Path artifact : artifacts) {
             String prefix = "artifact-" + index++ + "/";
             if (Files.isDirectory(artifact)) {
-                try (java.util.stream.Stream<Path> files = Files.walk(artifact)) {
+                try (Stream<Path> files = Files.walk(artifact)) {
                     for (Path path : files.sorted().collect(Collectors.toList())) {
                         if (Files.isSymbolicLink(path)) {
                             throw new IllegalStateException("Symlink in analyzer inputs: " + path);

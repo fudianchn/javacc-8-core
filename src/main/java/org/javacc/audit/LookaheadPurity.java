@@ -13,7 +13,6 @@ import java.util.*;
 import java.util.stream.Collectors;
 import org.javacc.parser.*;
 
-/** A deliberately small effect-free grammar subset. Anything else keeps the Java fallback. */
 final class LookaheadPurity {
     private LookaheadPurity() {}
 
@@ -85,13 +84,11 @@ final class LookaheadPurity {
             }
         }
         int braces = 0;
-        Set<Token> end = Collections.newSetFromMap(new IdentityHashMap<>());
-        end.add(production.lastToken);
         for (Token token = production.firstToken; token != null; token = token.next) {
             if (token.image.equals("{")) {
                 braces++;
             }
-            if (end.contains(token)) {
+            if (token == production.lastToken) {
                 break;
             }
         }

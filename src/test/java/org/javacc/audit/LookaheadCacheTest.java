@@ -14,6 +14,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -61,6 +64,21 @@ class LookaheadCacheTest {
         assertEquals(Files.readString(root.resolve("warm/inventory.json")),
                 Files.readString(root.resolve("full/inventory.json")));
         assertEquals(2, Files.readAllLines(root.resolve("warm/inventory.tsv")).size());
+    }
+
+    @Test
+    void repeatedDependenciesFitInOneCacheEntry() throws Exception {
+        LookaheadSnapshot snapshot = LookaheadSnapshot.parse(GRAMMAR, "external", "engine");
+        String name = "Rule" + "x".repeat(65536);
+        String hash = LookaheadAnalysis.sha(name);
+        snapshot.dependencyCache.putAll(IntStream.range(0, 1024).boxed()
+                .collect(Collectors.toMap(i -> "Owner" + i, i -> Map.of(name, hash))));
+        String key = LookaheadCache.key(GRAMMAR, "engine");
+        LookaheadCache.write(root, key, snapshot);
+        LookaheadSnapshot restored = LookaheadCache.read(root, key);
+        assertNotNull(restored);
+        assertEquals(snapshot.dependencyCache, restored.dependencyCache);
+        assertEquals(snapshot.sites, restored.sites);
     }
 
     @Test

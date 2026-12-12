@@ -10,13 +10,14 @@
 package org.javacc.audit;
 
 import java.io.*;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 
-/** Local, content-addressed data cache. Never deserializes JavaCC objects or executable objects. */
 final class LookaheadCache {
-    private static final String FORMAT = "lookahead-facts-2";
+    private static final String FORMAT = "lookahead-facts-3";
     private static final int LIMIT = 64 * 1024 * 1024;
+    private static final int TAG_AND_INT = 1 + Integer.BYTES;
 
     private LookaheadCache() {}
 
@@ -41,12 +42,11 @@ final class LookaheadCache {
                     return null;
                 }
                 try (DataInputStream data = new DataInputStream(new ByteArrayInputStream(bytes))) {
-                    LookaheadSnapshot snapshot = LookaheadSnapshot.fromCache(readValue(data, 0));
-                    return data.read() == -1 ? snapshot : null;
+                    Object value = readValue(data, 0, new ArrayList<>());
+                    return data.read() == -1 ? LookaheadSnapshot.fromCache(value) : null;
                 }
             }
         } catch (IOException | RuntimeException error) {
-            // A truncated, incompatible or corrupted cache is a miss, never reusable evidence.
             return null;
         }
     }
@@ -58,12 +58,11 @@ final class LookaheadCache {
         }
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (DataOutputStream data = new DataOutputStream(bytes)) {
-            writeValue(data, snapshot.cacheValue());
+            if (!writeValue(data, snapshot.cacheValue(), new HashMap<>())) {
+                return;
+            }
         }
         byte[] payload = bytes.toByteArray();
-        if (payload.length > LIMIT) {
-            throw new IOException("Lookahead cache exceeds size limit");
-        }
         Path temporary = Files.createTempFile(directory, "facts-", ".tmp");
         try {
             try (DataOutputStream data =
@@ -72,6 +71,9 @@ final class LookaheadCache {
                 data.writeUTF(key);
                 data.writeUTF(LookaheadAnalysis.sha(payload));
                 data.writeInt(payload.length);
+                if (data.size() + payload.length > LIMIT) {
+                    return;
+                }
                 data.write(payload);
             }
             try {
@@ -101,14 +103,15 @@ final class LookaheadCache {
         return bytes;
     }
 
-    private static void writeValue(DataOutputStream output, Object value) throws IOException {
+    private static boolean writeValue(DataOutputStream output, Object value,
+            Map<String, Integer> strings) throws IOException {
+        if (output.size() > LIMIT - TAG_AND_INT) {
+            return false;
+        }
         if (value == null) {
             output.writeByte('n');
         } else if (value instanceof String) {
-            output.writeByte('s');
-            byte[] bytes = value.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            output.writeInt(bytes.length);
-            output.write(bytes);
+            return writeString(output, (String) value, strings);
         } else if (value instanceof Boolean) {
             output.writeByte('b');
             output.writeBoolean((Boolean) value);
@@ -119,21 +122,46 @@ final class LookaheadCache {
             output.writeByte('m');
             output.writeInt(((Map<?, ?>) value).size());
             for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
-                writeValue(output, entry.getKey().toString());
-                writeValue(output, entry.getValue());
+                if (!writeValue(output, entry.getKey().toString(), strings)
+                        || !writeValue(output, entry.getValue(), strings)) {
+                    return false;
+                }
             }
         } else if (value instanceof Collection<?>) {
             output.writeByte(value instanceof Set<?> ? 't' : 'l');
             output.writeInt(((Collection<?>) value).size());
             for (Object item : (Collection<?>) value) {
-                writeValue(output, item);
+                if (!writeValue(output, item, strings)) {
+                    return false;
+                }
             }
         } else {
             throw new IOException("Unsupported cache value: " + value.getClass());
         }
+        return true;
     }
 
-    private static Object readValue(DataInputStream input, int depth) throws IOException {
+    private static boolean writeString(DataOutputStream output, String value,
+            Map<String, Integer> strings) throws IOException {
+        Integer index = strings.get(value);
+        if (index != null) {
+            output.writeByte('r');
+            output.writeInt(index);
+            return true;
+        }
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > LIMIT - output.size() - TAG_AND_INT) {
+            return false;
+        }
+        strings.put(value, strings.size());
+        output.writeByte('s');
+        output.writeInt(bytes.length);
+        output.write(bytes);
+        return true;
+    }
+
+    private static Object readValue(DataInputStream input, int depth, List<String> strings)
+            throws IOException {
         if (depth > 64) {
             throw new IOException("Invalid cache nesting");
         }
@@ -142,42 +170,49 @@ final class LookaheadCache {
             case 'n':
                 return null;
             case 's':
-                return new String(readBytes(input),
-                        java.nio.charset.StandardCharsets.UTF_8);
+                String value = new String(readBytes(input), StandardCharsets.UTF_8);
+                strings.add(value);
+                return value;
+            case 'r':
+                int index = size(input);
+                if (index >= strings.size()) {
+                    throw new IOException("Invalid cache string reference");
+                }
+                return strings.get(index);
             case 'b':
                 return input.readBoolean();
             case 'i':
                 return input.readInt();
             case 'm':
-                return readMap(input, depth);
+                return readMap(input, depth, strings);
             case 't':
             case 'l':
-                return readCollection(input, depth, tag == 't');
+                return readCollection(input, depth, tag == 't', strings);
             default:
                 throw new IOException("Unknown cache value");
         }
     }
 
-    private static Map<String, Object> readMap(DataInputStream input, int depth)
+    private static Map<String, Object> readMap(DataInputStream input, int depth, List<String> strings)
             throws IOException {
         Map<String, Object> result = new TreeMap<>();
         int size = size(input);
         for (int i = 0; i < size; i++) {
-            Object key = readValue(input, depth + 1);
+            Object key = readValue(input, depth + 1, strings);
             if (!(key instanceof String) || result.containsKey(key)) {
                 throw new IOException("Invalid cache key");
             }
-            result.put((String) key, readValue(input, depth + 1));
+            result.put((String) key, readValue(input, depth + 1, strings));
         }
         return result;
     }
 
-    private static Collection<Object> readCollection(DataInputStream input, int depth, boolean set)
-            throws IOException {
+    private static Collection<Object> readCollection(DataInputStream input, int depth, boolean set,
+            List<String> strings) throws IOException {
         Collection<Object> result = set ? new LinkedHashSet<>() : new ArrayList<>();
         int size = size(input);
         for (int i = 0; i < size; i++) {
-            result.add(readValue(input, depth + 1));
+            result.add(readValue(input, depth + 1, strings));
         }
         return result;
     }

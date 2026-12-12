@@ -1,8 +1,12 @@
-# Lookahead review reports
+# Review LOOKAHEAD decisions
 
-`org.javacc.audit.LookaheadAudit` compares explicit lookahead decisions in a Git baseline and working tree. It writes an inventory, changed-context report and proposed evidence bindings. It does not rewrite a grammar or prove semantic equivalence.
+Compare a working grammar with a Git revision. Changing a caller from `Opt() <A> <B>` to `Opt() <A> <C>` can trigger a review of `LOOKAHEAD(2)` inside an unchanged `Opt()`.
 
-Core and the audit CLI preserve the Java 8 bytecode/API target. Tests that compile generated fixtures require JDK 11 or newer. Run with core and the grammar's code generator on the classpath:
+## Run the CLI
+
+1. Pick a Git SHA-1 repository. Use `HEAD` to review uncommitted edits.
+2. Create an empty `evidence.tsv` for the first run.
+3. Supply the core and generator JARs and replace the paths below. On Windows, separate JARs with `;`.
 
 ```sh
 java -Xss4m -cp core.jar:java-generator.jar org.javacc.audit.LookaheadAudit \
@@ -11,26 +15,44 @@ java -Xss4m -cp core.jar:java-generator.jar org.javacc.audit.LookaheadAudit \
   policy regression/CommandsTest.java
 ```
 
-Use `;` as the classpath separator on Windows. The arguments are repository, baseline commit/ref, report directory, evidence TSV, repository-relative grammar path, cache directory, fail-on-findings, forced-full-analysis, then optional repository-relative files or directory trees. `.jj` input is parsed directly; `.jjt` input first runs JJTree. Empty evidence files are supported. Generation or validation errors always fail; findings fail only when requested. Git SHA-1 repositories are currently required.
+| Position | Argument | Meaning |
+| --- | --- | --- |
+| 1, 2 | Repository, revision | Git root and baseline ref |
+| 3, 4 | Report directory, evidence file | Output folder and existing TSV |
+| 5, 6 | Grammar, cache directory | Repository-relative `.jj` or `.jjt` file and cache location |
+| 7, 8 | `fail-on-findings`, `full-analysis` | Set the first to `true` to fail after reporting findings. Set the second to `true` to bypass caching and incremental reuse. |
+| 9 onward | Optional watched paths | Extra repository-relative files or trees |
 
-The Java API is `LookaheadAudit.audit(Path repository, String baseRef, Path reportDirectory, Path evidenceFile, String grammarPath, Path cacheDirectory, boolean failOnFindings, boolean full, List<String> additionalWatchedPaths)`. Paths passed as `Path` are resolved against the process working directory. Grammar and additional input paths are repository-relative. The API launches JJTree in a separate JVM for `.jjt`, and requires a complete ordinary Java classpath; module-path-only launching is not supported. Do not run overlapping calls against the same report directory. Fact computation uses JavaCC's existing option machinery and is not advertised as thread-safe.
+Both flags require `true` or `false`. Generation and validation errors always fail. Use `/` in repository-relative paths. Other paths resolve from the working directory.
 
-## Inputs and cache
+## Review the output
 
-Production Java/resources, Maven/Gradle build files, wrappers and configuration are watched by default. Add all other inputs affecting parser behavior or the claimed regression evidence, including custom source roots, policy files and tests. Unlisted inputs cannot invalidate evidence. Symlinked watched files/trees are rejected. Source locations, absolute build paths, SQL corpora and project-specific tests do not belong in this module.
+1. Open `report.json`. If `needsReview` is true, check `changes`, `invalidatedEvidence` and `globalSignals`.
+2. Locate each decision in `inventory.tsv` or `inventory.json`. Verify parser behavior and input consumption before removing a guard. The tool never rewrites the grammar.
+3. For a new review, add a row with `pending` as its fingerprint and rerun. Check the proposed fingerprint in `binding-candidates.tsv` against the code and tests before accepting it.
 
-Cache entries contain checksummed, validated data, never serialized executable Java objects. Keys bind complete grammar content, input kind/path and actual loaded analyzer/core/generator contents plus runtime identity. Renaming a JAR does not bypass identity checks. Separate JVM content hits skip JJTree, grammar parsing and fixed-point analysis; external inputs are rebound on every invocation. A changed grammar still undergoes complete JavaCC syntax and semantic validation before incremental FIRST/nullable, FOLLOW and decision reuse. This is not an incremental grammar parser. Invalid or incompatible entries are cache misses.
+Use one tab-separated evidence row per decision. Supply the anchor or unique production name, fingerprint, reason, regression reference and optional scope. Duplicate bindings and unknown scopes fail validation.
 
-Review bindings change after migration because the analyzer/generator identity changes. Review the report and actual code before copying proposed fingerprints into evidence. Proposed bindings are candidates, not approvals.
+- `context` (default) covers callers, competing alternatives, probes, callees and continuations. Opaque Java and uncertain lexer behavior can invalidate prior reviews.
+- `token-probe` requires one positive, unnested token restriction without predicates or Java side effects. Verify ASTs, continuations, errors and state or dialect guards separately.
 
-## Evidence and limits
+## Cache and watched inputs
 
-TSV columns are key, fingerprint, reason, regression reference, and optional scope. Four-column records retain `context` scope. An explicit fifth column `token-probe` certifies one complete, positive, unnested token restriction with no predicate or Java side effects. It does not certify ASTs, continuations, error behavior or whole-production cleanup. Unknown scopes and unsupported token certificates fail.
+Production Java, resources, Maven and Gradle files, wrappers and configuration are watched automatically. List custom source roots, policy files and regression tests explicitly. Unwatched changes cannot invalidate evidence. Symlinked watched inputs are rejected.
 
-Full contexts bind caller reachability, competing alternatives, prefix probes, complete callee closures and continuations. Opaque Java and uncertain lexical information cause conservative invalidation; the analyzer cannot prove arbitrary Java code independent. Neither FIRST/FOLLOW1 facts nor a token certificate authorize deleting a lookahead. Keep state/dialect/interruption guards and verify complete consumption and parser behavior separately.
+Cache keys include grammar contents and path, runtime and loaded analyzer, core and generator artifacts. A hit skips JJTree, parsing and fixed-point analysis. Watched inputs are checked every run. Changed grammars undergo full JavaCC validation before FIRST, nullable, FOLLOW and decision reuse.
 
-## Tests and provenance
+Checksummed entries store repeated strings once. Incompatible or corrupt entries trigger fresh analysis. Entries over 64 MiB stay uncached. Changing the analyzer or generator can invalidate evidence.
 
-The audit suite includes independent JVM cache tests, changed-versus-cold oracles and small generated command grammars exercising caller/probe reachability, hidden Java calls, inline token names and lexical transitions. It does not require a SQL grammar. Generator-backed tests use the test-scoped Java generator; no generator dependency is added to core at runtime.
+## Java API
 
-The implementation is adapted from JSQLParser's lookahead auditing work. Original copyright notices are retained under the Apache 2.0 option; see `LICENSE-LOOKAHEAD` and `LICENSE-APACHEV2`. Other JavaCC files retain their existing license.
+```java
+LookaheadAudit.audit(repository, baseRef, reportDirectory, evidenceFile,
+        grammarPath, cacheDirectory, failOnFindings, full, additionalWatchedPaths);
+```
+
+Use `Path` for directories and the evidence file, `String` for both the ref and grammar path, and `List<String>` for watched paths. Run sequentially because JavaCC shares option state. Use a regular classpath. The CLI and API parse `.jj` directly and launch JJTree in a separate JVM for `.jjt`.
+
+Core and CLI target Java 8. Generated-parser tests need JDK 11 or newer and a test-scoped Java generator.
+
+The audit adapts JSqlParser's work under [Apache 2.0](LICENSE-APACHEV2). See [the original notice](LICENSE-LOOKAHEAD). Other JavaCC files retain their existing license.

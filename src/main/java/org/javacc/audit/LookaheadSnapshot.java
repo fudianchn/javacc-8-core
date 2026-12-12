@@ -14,7 +14,6 @@ import java.util.*;
 import java.util.stream.Collectors;
 import org.javacc.parser.*;
 
-/** Validated syntax plus versioned lexical facts; Java effects remain conservative. */
 final class LookaheadSnapshot {
     final Map<String, Map<String, Object>> productions = new TreeMap<>();
     final List<Map<String, Object>> sites = new ArrayList<>();
@@ -86,15 +85,14 @@ final class LookaheadSnapshot {
     private static List<String> productionBody(NormalProduction production, Set<Token> owned) {
         List<String> body = new ArrayList<>();
         Token token = production.getFirstToken();
-        if (token == null || production.getLastToken() == null) {
+        Token last = production.getLastToken();
+        if (token == null || last == null) {
             throw new IllegalStateException("Missing production bounds");
         }
-        Set<Token> end = Collections.newSetFromMap(new IdentityHashMap<>());
-        end.add(production.getLastToken());
         while (true) {
             owned.add(token);
             body.add(token.image);
-            if (end.contains(token)) {
+            if (token == last) {
                 return body;
             }
             token = token.next;
@@ -476,7 +474,6 @@ final class LookaheadSnapshot {
     private Map<String, Object> dependencyHashes(String production, LookaheadGraph graph,
             Map<String, Set<String>> actualCallers,
             Map<String, String> continuationDigests) {
-        // Prefix probes and competing alternatives can restrict which inputs reach this call.
         Set<String> ancestors = LookaheadGraph.closure(AuditSupport.set(production), actualCallers);
         Set<String> needed = LookaheadGraph.closure(ancestors, graph.calls);
         Map<String, Object> result = new TreeMap<>();

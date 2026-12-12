@@ -12,7 +12,6 @@ package org.javacc.audit;
 import java.util.*;
 import org.javacc.parser.*;
 
-/** Conservative lexical facts for review; never a parser equivalence proof. */
 final class LookaheadAnalysis {
     final Context context;
     final Map<String, First> first = new LinkedHashMap<>();
@@ -61,7 +60,7 @@ final class LookaheadAnalysis {
         if (e instanceof TryBlock) {
             return AuditSupport.list(((TryBlock) e).exp);
         }
-        return AuditSupport.list(); // A NonTerminal is a call; do not traverse its target here.
+        return AuditSupport.list();
     }
 
     First inspect(Expansion e) {
@@ -174,36 +173,40 @@ final class LookaheadAnalysis {
         }
     }
 
-    boolean propagate(Expansion e, Set<Integer> after) {
-        if (e == null) {
-            return false;
+    void propagate(Expansion expansion, Set<Integer> after) {
+        if (expansion == null) {
+            return;
         }
-        boolean changed = localFollows.computeIfAbsent(e, k -> new TreeSet<>()).addAll(after);
-        if (!(e instanceof NonTerminal)) {
-            if (e instanceof Sequence) {
-                Set<Integer> next = new TreeSet<>(after);
-                List<Expansion> cs = children(e);
-                for (int i = cs.size() - 1; i >= 0; i--) {
-                    Expansion c = cs.get(i);
-                    changed |= propagate(c, next);
-                    First cf = inspect(c);
-                    Set<Integer> n = new TreeSet<>(cf.tokens);
-                    if (cf.nullable) {
-                        n.addAll(next);
-                    }
-                    next = n;
-                }
-            } else {
-                Set<Integer> next = new TreeSet<>(after);
-                if (e instanceof ZeroOrMore || e instanceof OneOrMore) {
-                    next.addAll(inspect(e).tokens);
-                }
-                for (Expansion c : children(e)) {
-                    changed |= propagate(c, next);
-                }
+        localFollows.computeIfAbsent(expansion, key -> new TreeSet<>()).addAll(after);
+        if (expansion instanceof NonTerminal) {
+            return;
+        }
+        if (expansion instanceof Sequence) {
+            propagateSequence(children(expansion), after);
+            return;
+        }
+        Set<Integer> next = after;
+        if (expansion instanceof ZeroOrMore || expansion instanceof OneOrMore) {
+            next = new TreeSet<>(after);
+            next.addAll(inspect(expansion).tokens);
+        }
+        for (Expansion child : children(expansion)) {
+            propagate(child, next);
+        }
+    }
+
+    private void propagateSequence(List<Expansion> units, Set<Integer> after) {
+        Set<Integer> next = after;
+        for (int i = units.size() - 1; i >= 0; i--) {
+            Expansion unit = units.get(i);
+            propagate(unit, next);
+            First first = inspect(unit);
+            Set<Integer> before = new TreeSet<>(first.tokens);
+            if (first.nullable) {
+                before.addAll(next);
             }
+            next = before;
         }
-        return changed;
     }
 
     boolean oneTokenOnly(Expansion e) {
@@ -273,10 +276,8 @@ final class LookaheadAnalysis {
     private First competitors(Expansion decision, Expansion branch) {
         First result = new First();
         if (decision instanceof Choice) {
-            Set<Expansion> selected = Collections.newSetFromMap(new IdentityHashMap<>());
-            selected.add(branch);
             for (Expansion other : children(decision)) {
-                if (!selected.contains(other)) {
+                if (other != branch) {
                     addCompetitor(result, other, decision);
                 }
             }
@@ -330,9 +331,7 @@ final class LookaheadAnalysis {
     }
 
     private boolean scansActualBranch(Lookahead lookahead) {
-        Set<Expansion> branch = Collections.newSetFromMap(new IdentityHashMap<>());
-        branch.add(parents.get(lookahead));
-        return branch.contains(lookahead.getLaExpansion());
+        return parents.get(lookahead) == lookahead.getLaExpansion();
     }
 
     private void recordLookahead(Lookahead la, String production, boolean inProbe) {
